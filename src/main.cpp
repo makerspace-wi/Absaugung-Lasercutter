@@ -12,10 +12,15 @@ Gemessen werden soll die Druckdifferenz vor und nach dem Filter(n) - der ansteig
 Es wird 2 Druckdifferenzkanäle geben.
 
 MQTT-Topics:
-Subscribe to topic lcfilter/stat/value_1 - value_2 - heartbeat - pwmmax - pwmact - nachlauf - ip - statusmsg
+Subscribe to topic lcfilter/stat/value_1 - value_2 - heartbeat - pwmact - nachlauf - ip - statusmsg
 Publish to topic lcfilter/cmnd/data      tara - nachlaufN (N = Wert in Sekunden)
 
 Cotroller SW kann über OTA-Programming geladen werden ==> IP-Adresse/update
+
+Last changes:
+- 2024-06-12 1.0.5 t4 Intervall auf 1000ms gesetzt - Dieter H
+- 2026-12-16 1.0.6 Startup läuft ohne WLAN/NTP/MQTT weiter (Timeout statt Endlosschleife)
+              - Blowersteuerung funktioniert offline - Dieter H
 */
 
 #include <Arduino.h>
@@ -46,11 +51,12 @@ void refreshOffsetValueAndSaveToEEprom();
 void mainloop();
 void callback(char *, byte *, unsigned int);
 void reconnect();
+void check_mqtt();
 void setup_wifi();
 void heartbeat();
 void convert();
 void check_laser();
-void disable_pwm();
+void blower_off();
 void publish_data();
 void check_tara();
 
@@ -84,6 +90,12 @@ const int tareOffsetVal_eepromAdress_1 = 8;
 const int tareOffsetVal_eepromAdress_2 = 12;
 const int nachlaufVal_eepromAdress = 16;
 
+// Timeouts - Startup und Blowersteuerung dürfen nie auf WLAN/NTP/MQTT blockieren
+const unsigned long WIFI_CONNECT_TIMEOUT = 20000;   // ms - max. Wartezeit WLAN beim Setup
+const unsigned long NTP_CONNECT_TIMEOUT = 10000;    // ms - max. Wartezeit NTP beim Setup
+const unsigned long MQTT_RECONNECT_INTERVAL = 5000; // ms - Mindestabstand MQTT-Reconnects
+const unsigned long WIFI_RECONNECT_INTERVAL = 30000; // ms - Mindestabstand WLAN-Reconnects
+
 unsigned long t = 0;
 String temp_str_1;
 String temp_str_2;
@@ -93,7 +105,7 @@ char msg[50];
 char buffer[256];
 
 int blower_active = 0;
-int nachlauf = 30; // Nachlauf in Sekunden
+int nachlauf = 60; // Nachlauf in Sekunden
 float ch1;
 float ch2;
 
@@ -106,7 +118,6 @@ const char *PubTopicTime = "lcfilter/time";           // Topic Time
 const char *PubTopicStatus = "lcfilter/statusmsg";    // Topic Status Message
 const char *PubTopicSensor_1 = "lcfilter/value_1";    // Topic Status Message
 const char *PubTopicSensor_2 = "lcfilter/value_2";    // Topic Status Message
-const char *PubTopicPWMMAX = "lcfilter/pwmmax";       // Topic max pwm value
 const char *PubTopicPWMACT = "lcfilter/blower_active";       // Topic blower status
 const char *PubTopicNachlauf = "lcfilter/nachlauf";   // Topic actual nachlauf value
 const char *PubTopicIP = "lcfilter/ip";               // Topic actual ip
@@ -119,9 +130,9 @@ Task t1(TASK_SECOND * 5, TASK_FOREVER, &mainloop, &ts, true);     // main task
 Task t2(TASK_SECOND / 5, TASK_FOREVER, &convert, &ts, true);      // convert task
 Task t3(TASK_SECOND * 10, TASK_FOREVER, &heartbeat, &ts, true);   // hartbeat task
 Task t4(TASK_SECOND / 4, TASK_FOREVER, &check_laser, &ts, true);  // check STATUS of LC-Controller
-Task t5(0, TASK_ONCE, &disable_pwm, &ts, false);
+Task t5(0, TASK_ONCE, &blower_off, &ts, false);   // turn blower off after run-on time
 Task t6(0, TASK_ONCE, &publish_data, &ts, false);
-Task t7(TASK_HOUR, TASK_FOREVER, &check_tara, &ts, false);
+Task t7(TASK_MINUTE * 5, TASK_FOREVER, &check_tara, &ts, false);
 
 void setup()
 {
@@ -142,14 +153,21 @@ void setup()
   timeClient.setTimeOffset(3600);
   client.setServer(MQTT_BROKER, MQTT_PORT);
   client.setCallback(callback);
-  client.connect(clientId);
-  client.subscribe(SubTopicCmnd);
+  client.setSocketTimeout(2); // failed connect() attempts stay short (max ~2s block)
+  check_mqtt();               // verbindet nur wenn WLAN oben ist, sonst wird übersprungen
  
   timeClient.update();
-  while (timeClient.isTimeSet() != true)
+
+  // Auf NTP-Zeit warten, aber nur wenn WLAN oben ist und nur begrenzte Zeit -
+  // ohne WLAN/NTP muss der Controller trotzdem hochfahren (Blowersteuerung!)
+  if (WiFi.status() == WL_CONNECTED)
   {
-    delay(500);
-    timeClient.update();
+    unsigned long ntp_timeout = millis() + NTP_CONNECT_TIMEOUT;
+    while (!timeClient.isTimeSet() && millis() < ntp_timeout)
+    {
+      delay(500);
+      timeClient.update();
+    }
   }
 
   Serial.println();
@@ -217,6 +235,7 @@ void loop(void)
 {
   ts.execute();
   client.loop();
+  check_mqtt();
   ElegantOTA.loop();
 }
 
@@ -237,8 +256,8 @@ void mainloop()
   // get smoothed value from the dataset:
   if (newDataReady)
   {
-    ch1 = MP2010DP_1.getData();
-    ch2 = MP2010DP_2.getData();
+    ch1 = MP2010DP_1.getData() * 2;
+    ch2 = MP2010DP_2.getData() * 2;
     Serial.print("Output val 1: ");
     Serial.println(ch1);
     Serial.print("Output val 2: ");
@@ -291,12 +310,17 @@ void check_tara()
   }
 }
 
-void check_WiFi()
+void check_WiFi() // neuen WLAN-Verbindungsversuch anstossen, ohne zu blockieren
 {
-  if ((WiFi.status() != WL_CONNECTED))
+  static unsigned long last_attempt = 0;
+  if (WiFi.status() != WL_CONNECTED)
   {
-    Serial.println(F("\nWiFi lost. Call setup_wifi()"));
-    setup_wifi();
+    if (millis() - last_attempt >= WIFI_RECONNECT_INTERVAL)
+    {
+      last_attempt = millis();
+      Serial.println(F("WiFi not connected - triggering reconnect"));
+      WiFi.reconnect(); // non-blocking, ESP8266 versucht im Hintergrund weiter
+    }
   }
 }
 
@@ -304,41 +328,72 @@ void heartbeat()
 {
   timeClient.update();
   client.publish(PubTopicHeartbeat, String(timeClient.getFormattedTime()).c_str());
+  client.publish(PubTopicIP, WiFi.localIP().toString().c_str());
 }
 
 void setup_wifi()
 {
   WiFi.hostname(newHostname.c_str());
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true); // ESP8266 reconnects in the background on its own
   WiFi.begin(WIFI_SSID, WIFI_PW);
   Serial.println("");
-  while (WiFi.status() != WL_CONNECTED)
+  Serial.print("Connecting to ");
+  Serial.println(WIFI_SSID);
+
+  // Warte nur begrenzte Zeit - ohne WLAN startet der Controller offline weiter
+  unsigned long wifi_timeout = millis() + WIFI_CONNECT_TIMEOUT;
+  while (WiFi.status() != WL_CONNECTED && millis() < wifi_timeout)
   {
     delay(500);
     Serial.print(".");
   }
 
   Serial.println("");
-  Serial.print("Connected to ");
-  Serial.println(WIFI_SSID);
-  Serial.print("IP address: ");
-  Serial.println(WiFi.localIP());
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    Serial.print("Connected to ");
+    Serial.println(WIFI_SSID);
+    Serial.print("IP address: ");
+    Serial.println(WiFi.localIP());
+  }
+  else
+  {
+    Serial.println("No WLAN - starting offline, auto reconnect runs in background");
+  }
 }
 
-void reconnect()
+void reconnect() // MQTT verbinden (throttled aufgerufen durch check_mqtt)
 {
-  check_WiFi();
-
-  if (!client.connected())
+  if (!client.connect(clientId))
   {
-    if (!client.connect(clientId))
-    {
-      Serial.print("Reconnecting...");
-      Serial.print("failed, rc=");
-      Serial.print(client.state());
-    }
+    Serial.print("MQTT connect failed, rc=");
+    Serial.println(client.state());
+  }
+  else
+  {
     client.subscribe(SubTopicCmnd);
   }
+}
+
+void check_mqtt() // hält die MQTT-Verbindung am Leben, blockiert die Blowersteuerung nie
+{
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    check_WiFi();
+    return;
+  }
+  if (client.connected())
+  {
+    return; // verbunden - nichts zu tun
+  }
+  static unsigned long last_attempt = 0;
+  if (millis() - last_attempt < MQTT_RECONNECT_INTERVAL)
+  {
+    return; // Pause zwischen den Versuchen einhalten
+  }
+  last_attempt = millis();
+  reconnect();
 }
 
 void callback(char *topic, byte *payload, unsigned int length)
@@ -369,31 +424,29 @@ void callback(char *topic, byte *payload, unsigned int length)
   }
 }
 
-void check_laser() // check if laser is active - on true turn on PWM
+void check_laser() // check if laser is active - on true turn blower on (on/off only, no PWM)
 {
   if (!digitalRead(laser_signal))
   {
     blower_active = 1;
-    //analogWrite(blower, blower_active);
     digitalWrite(blower, LOW);
-    t4.setInterval(TASK_SECOND * 5);
+    t4.setInterval(TASK_SECOND * 1);  // 1000ms
     t5.restartDelayed(nachlauf * TASK_SECOND);
     t6.restart(); // publish data
-    t7.disable(); // hourly tara check
+    t7.disable(); // periodic tara check paused while blower runs
     client.publish(PubTopicLaser, String(1).c_str());
   }
-  // Nachlaufzeit mit halber Lüfterleistung
+  // Nachlaufzeit - Lüfter läuft weiter mit voller Leistung
   if (digitalRead(laser_signal) && blower_active > 0)
   {
     blower_active = 1;
-    //analogWrite(blower, blower_active);
-    t4.setInterval(TASK_SECOND * 5);
+    t4.setInterval(TASK_SECOND * 1);  // 1000ms
     t6.restart(); // publish data
     client.publish(PubTopicLaser, String(0).c_str());
   }
 }
 
-void disable_pwm() // disable PWM
+void blower_off() // turn blower off after the run-on time
 {
   blower_active = 0;
   digitalWrite(blower, HIGH);
