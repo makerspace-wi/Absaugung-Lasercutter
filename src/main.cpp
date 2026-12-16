@@ -20,7 +20,7 @@ Cotroller SW kann über OTA-Programming geladen werden ==> IP-Adresse/update
 Last changes:
 - 2024-06-12 1.0.5 t4 Intervall auf 1000ms gesetzt - Dieter H
 - 2026-12-16 1.0.6 Startup läuft ohne WLAN/NTP/MQTT weiter (Timeout statt Endlosschleife)
-              - Blowersteuerung funktioniert offline - Dieter H
+- Blowersteuerung funktioniert offline - Dieter H
 */
 
 #include <Arduino.h>
@@ -70,19 +70,6 @@ NTPClient timeClient(ntpUDP);
 PubSubClient client(espClient);
 Scheduler ts;
 AsyncWebServer server(80);
-
-/*
-// The neatest way to access variables stored in EEPROM is using a structure
-struct MyEEPROMStruct {
-  int     calVal_1;
-  int     calVal_2;
-  int     tareOffsetVal_1;
-  int     tareOffsetVal_2;
-  int     DelayVal;
-  int     pwmMaxVal;
-  boolean state;
-} eepromVar1, eepromVar2;
-*/
 
 const int calVal_eepromAdress_1 = 0;
 const int calVal_eepromAdress_2 = 4;
